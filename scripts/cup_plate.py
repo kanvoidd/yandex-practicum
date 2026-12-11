@@ -1,0 +1,312 @@
+"""Run the UR5e cup_plate experiments and build the review bundle."""
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import random
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from zipfile import ZipFile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RUN = Path("runs/cup_plate")
+DATA = Path("data/ur5e/cup_plate")
+RECIPE = Path("configs/ppo_calibrated.json")
+SCENES = Path("configs/cup_plate_experiments.json")
+TARGET = "ur5e/cup_plate"
+PAIR = ("--robot", "ur5e", "--task", "cup_plate")
+EPOCHS = 30
+TUNE_SEED = 50000
+FINAL_SEED = 60000
+EVAL_EPISODES = 50
+
+
+def read(path):
+    return Path(path).read_text(encoding="utf-8")
+
+
+def load(path):
+    return json.loads(read(path))
+
+
+def save(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def command(label, module, *args, cwd=ROOT):
+    log = RUN / "logs" / f"{label}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    argv = [sys.executable, "-u", "-m", module, *map(str, args)]
+    with log.open("a", encoding="utf-8") as stream:
+        line = shlex.join(["python", "-m", module, *map(str, args)])
+        print(f"{label}: {line}", flush=True)
+        print(line, file=stream, flush=True)
+        started = time.monotonic()
+        result = subprocess.run(argv, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT)
+        print(f"exit={result.returncode}; seconds={time.monotonic() - started:.1f}", file=stream)
+    if result.returncode:
+        raise RuntimeError(f"{label} failed; see {log}")
+
+
+def prepare():
+    parameters = {}
+    for group, factors in load(SCENES).items():
+        for factor, value in factors.items():
+            parameters[group, factor] = RUN / "parameters" / f"{group}_{factor}.json"
+            save(parameters[group, factor], value)
+    save(RUN / "parameters/my_training_scenes.json", list(load(SCENES)["train"].values()))
+    save(RUN / "train_25.json", sorted(random.Random(42).sample(range(100), 25)))
+    recipe = load(RECIPE)
+    stage_id = recipe["outputs"][TARGET]
+    stage = next(node for node in recipe["stages"] if node["id"] == stage_id)
+    old_lr = stage["train"]["learning_rate"]
+    stage["train"]["learning_rate"] = old_lr / 2
+    save(RUN / "ppo_variant.json", recipe)
+    save(RUN / "ppo_comparison.json", dict(stage=stage_id, official_lr=old_lr, variant_lr=old_lr / 2))
+    return parameters, stage_id
+
+
+def evaluate(label, kind, checkpoint, seed, parameters=None, episodes=EVAL_EPISODES, videos=None):
+    path = RUN / "eval" / f"{label}.json"
+    flags = []
+    if parameters:
+        flags.extend(("--parameters", parameters))
+    if videos:
+        flags.extend(("--video-dir", videos))
+    command(label, "physical_ai.evaluate", *PAIR, "--kind", kind, "--checkpoint", checkpoint,
+            "--episodes", episodes, "--seed", seed, "--out", path, *flags)
+    result = load(path)
+    if result["n"] != episodes or [row["seed"] for row in result["episodes"]] != list(range(seed, seed + episodes)):
+        raise ValueError(f"Incomplete or unpaired evaluation: {path}")
+    return result
+
+
+def require_admission(label, result):
+    if result["successes"] < 40:
+        raise RuntimeError(f"{label}: {result['successes']}/{result['n']}; need 40/50")
+
+
+def train_ppo(final_stage):
+    base, variant = RUN / "ppo", RUN / "ppo_variant"
+    command("ppo", "physical_ai.train_curriculum", "--recipe", RECIPE, "--target", TARGET, "--out", base)
+    original = {node["id"]: node for node in load(RECIPE)["stages"]}
+    parent = original[final_stage].get("resume_from") or original[final_stage].get("transfer_from")
+    while parent:
+        destination = variant / parent
+        if not destination.exists():
+            shutil.copytree(base / parent, destination)
+        parent = original[parent].get("resume_from") or original[parent].get("transfer_from")
+    command("ppo_variant", "physical_ai.train_curriculum", "--recipe", RUN / "ppo_variant.json",
+            "--target", TARGET, "--out", variant)
+    candidates = {
+        name: directory / load(directory / "outputs.json")[TARGET]["checkpoint"]
+        for name, directory in (("ppo", base), ("ppo_variant", variant))
+    }
+    results = {name: evaluate(f"tune_{name}_base", "rl", model, TUNE_SEED)
+               for name, model in candidates.items()}
+    selected = max(results, key=lambda name: results[name]["successes"])
+    require_admission(selected, results[selected])
+    model = candidates[selected]
+    save(RUN / "expert.json", dict(name=selected, checkpoint=model.as_posix(), sha256=digest(model)))
+
+
+def collect(name, model, episodes, seed, attempts, *flags):
+    directory = DATA / name
+    manifest = directory / "manifest.json"
+    if not manifest.exists():
+        command(f"data_{name}", "physical_ai.data", *PAIR, "--checkpoint", model, "--out",
+                directory, "--episodes", episodes, "--seed", seed, "--max-attempts", attempts, *flags)
+    summary = load(manifest)
+    records = [json.loads(line) for line in read(directory / "meta/provenance.jsonl").splitlines()]
+    info = load(directory / "meta/info.json")
+    expert_hash = digest(model)
+    if (summary["accepted"] != episodes or len(records) != episodes
+            or info["total_frames"] != sum(row["length"] for row in records)
+            or any(row["source"] != "ppo" or row["expert_sha256"] != expert_hash
+                   or not row["success"] or not seed <= row["seed"] < seed + attempts for row in records)):
+        raise ValueError(f"Invalid or incomplete provenance: {directory}")
+    return records
+
+
+def train_bc(parameters):
+    selection = load(RUN / "expert.json")
+    expert = Path(selection["checkpoint"])
+    if digest(expert) != selection["sha256"]:
+        raise ValueError("Selected expert checkpoint has changed")
+    command("snapshot_base", "physical_ai.scene_tools", *PAIR, "--snapshot", RUN / "scenes/base.png")
+    for (group, factor), path in parameters.items():
+        command(f"snapshot_{group}_{factor}", "physical_ai.scene_tools", *PAIR, "--parameters",
+                path, "--snapshot", RUN / "scenes" / f"{group}_{factor}.png")
+        if group == "train":
+            label = f"admission_{factor}"
+            require_admission(label, evaluate(label, "rl", expert, TUNE_SEED, path))
+    collect("train", expert, 100, 1000, 500)
+    collect("val", expert, 20, 10000, 100)
+    augmented = collect("augmented_train", expert, 100, 20000, 500,
+                        "--scene-bank", RUN / "parameters/my_training_scenes.json")
+    if {json.dumps(row["parameters"], sort_keys=True) for row in augmented} != {
+        json.dumps(value, sort_keys=True) for value in load(SCENES)["train"].values()
+    }:
+        raise ValueError("Missing training scene in augmented demonstrations")
+    models = dict(rl=expert)
+    for name in ("baseline", "proprio", "proprio_25", "robust"):
+        out = RUN / "bc" / name
+        models[name] = out / "best.ts"
+        train = DATA / ("augmented_train" if name == "robust" else "train")
+        flags = [] if name == "baseline" else ["--use-proprio"]
+        if name == "proprio_25":
+            flags.extend(("--train-episodes", RUN / "train_25.json"))
+        history = out / "history.json"
+        if not history.exists() or len(load(history)) != EPOCHS:
+            command(f"bc_{name}", "physical_ai.bc", "--train-dir", train, "--val-dir",
+                    DATA / "val", "--out", out, "--epochs", EPOCHS, "--seed", 0, *flags)
+    for group, seed in (("tune", TUNE_SEED), ("final", FINAL_SEED)):
+        for name, model in models.items():
+            kind = "rl" if name == "rl" else "bc"
+            base = evaluate(f"{group}_{name}_base", kind, model, seed)
+            if group == "final":
+                record_episode(f"{group}_{name}_base", kind, model, base)
+            if name in ("proprio", "robust"):
+                for factor in load(SCENES)[group]:
+                    label = f"{group}_{name}_{factor}"
+                    path = parameters[group, factor]
+                    result = evaluate(label, kind, model, seed, path)
+                    if group == "final":
+                        record_episode(label, kind, model, result, path)
+
+
+def record_episode(label, kind, model, result, parameters=None):
+    row = next((row for row in result["episodes"] if not row["success"]), result["episodes"][0])
+    evaluate(f"video_{label}", kind, model, row["seed"], parameters, episodes=1, videos=RUN / "videos" / label)
+
+
+def results():
+    lines = [
+        "## Измерения", "",
+        f"PPO: {load(RUN / 'ppo_comparison.json')}.", "",
+        f"Выбранный эксперт: {load(RUN / 'expert.json')}.", "",
+        f"Python {platform.python_version()}, {platform.platform()}, CPU: {platform.processor()}.", "",
+        "Точные версии библиотек: `runs/cup_plate/environment.txt`.", "",
+    ]
+    with (RUN / "eval_summary.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("split", "run", "seed", "successes", "episodes", "success_rate"))
+        for group in ("tune", "final", "admission"):
+            lines.extend((f"### {group}", "", "| Прогон | Seed | Успехи | SR | Разница с базой |",
+                          "| --- | ---: | ---: | ---: | ---: |"))
+            for path in sorted((RUN / "eval").glob(f"{group}_*.json")):
+                row = load(path)
+                seed = row["episodes"][0]["seed"]
+                writer.writerow((group, path.stem, seed, row["successes"], row["n"], row["success_rate"]))
+                base = path.with_stem(path.stem.rsplit("_", 1)[0] + "_base")
+                delta = row["successes"] - load(base)["successes"] if base != path and base.is_file() else None
+                difference = f"{delta:+d}" if delta is not None else ""
+                lines.append(f"| [{path.stem}]({path.as_posix()}) | {seed} | "
+                             f"{row['successes']}/{row['n']} | {row['success_rate']:.1%} | {difference} |")
+            lines.append("")
+    lines.extend(("### Данные LeRobot v3", "", "| Набор | Эпизоды | Кадры | Сбор |",
+                  "| --- | ---: | ---: | ---: |"))
+    for path in (DATA / "train", DATA / "val", DATA / "augmented_train"):
+        manifest = load(path / "manifest.json")
+        info = load(path / "meta/info.json")
+        attempts = len(manifest["attempts"])
+        accepted = manifest["accepted"]
+        lines.append(f"| [{path.name}]({path.as_posix()}/manifest.json) | {accepted} | "
+                     f"{info['total_frames']} | {accepted}/{attempts} ({accepted/attempts:.1%}) |")
+    lines.extend(("", "### Ошибка BC на выбранной эпохе", "",
+                  "| Модель | Эпоха | Train MSE | Val MSE | SHA-256 TorchScript |",
+                  "| --- | ---: | ---: | ---: | --- |"))
+    for name in ("baseline", "proprio", "proprio_25", "robust"):
+        path = RUN / "bc" / name
+        epoch = load(path / "best.json")["epoch"]
+        row = load(path / "history.json")[epoch - 1]
+        lines.append(f"| [{name}]({(path / 'history.json').as_posix()}) | {epoch} | "
+                     f"{row['train_mse']:.6f} | {row['val_mse']:.6f} | `{digest(path / 'best.ts')}` |")
+    (RUN / "results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    import importlib.metadata
+
+    versions = sorted(f"{dist.metadata['Name']}=={dist.version}" for dist in importlib.metadata.distributions())
+    (RUN / "environment.txt").write_text("\n".join(versions) + "\n", encoding="utf-8")
+
+
+def pack():
+    results()
+    from tempfile import mkdtemp
+
+    destination = Path(mkdtemp(prefix="submission-", dir=RUN)).resolve()
+    tracked = subprocess.check_output(["git", "ls-files", "-z"]).decode().rstrip("\0").split("\0")
+    for name in tracked:
+        path = Path(name)
+        if path.is_file():
+            target = destination / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+    for path in (DATA, *(RUN / name for name in (
+        "parameters", "eval", "logs", "scenes", "videos", "bc", "ppo", "ppo_variant",
+    ))):
+        shutil.copytree(path, destination / path)
+    for name in ("expert.json", "ppo_comparison.json", "ppo_variant.json", "train_25.json",
+                 "results.md", "eval_summary.csv", "environment.txt"):
+        shutil.copy2(RUN / name, destination / RUN / name)
+    manifest = load("submission.example.json")
+    models = manifest["models"][0]
+    expert = Path(load(RUN / "expert.json")["checkpoint"])
+    for key, source in [("rl", expert), *((f"bc_{name}", RUN / "bc" / name / "best.ts")
+                                         for name in ("baseline", "proprio", "robust"))]:
+        target = Path(models[key])
+        (destination / target).parent.mkdir(parents=True, exist_ok=True)
+        for suffix in (source.suffix, ".json"):
+            shutil.copy2(source.with_suffix(suffix), destination / target.with_suffix(suffix))
+        command(f"submission_{key}", "physical_ai.evaluate", *PAIR, "--kind",
+                "rl" if key == "rl" else "bc", "--checkpoint", target, "--episodes", 1,
+                "--seed", 80000, "--out", RUN / "submission_checks" / f"{key}.json", cwd=destination)
+        shutil.copy2(RUN / "logs" / f"submission_{key}.log", destination / RUN / "logs")
+    save(destination / "submission.json", manifest)
+    with (destination / "REPORT.md").open("w", encoding="utf-8") as stream:
+        stream.write(read("REPORT.md") + "\n" + read(RUN / "results.md"))
+    hashes = [f"{digest(path)}  {path.relative_to(destination).as_posix()}"
+              for path in sorted(destination.rglob("*")) if path.is_file()]
+    (destination / "SHA256SUMS").write_text("\n".join(hashes) + "\n", encoding="utf-8")
+    archive = shutil.make_archive(str(RUN / "ur5e-cup-plate-review"), "zip", destination)
+    with ZipFile(archive) as bundle:
+        required = {"REPORT.md", "submission.json", "SHA256SUMS"}
+        for key in ("rl", "bc_baseline", "bc_proprio", "bc_robust"):
+            required.update((models[key], Path(models[key]).with_suffix(".json").as_posix()))
+        if bundle.testzip() is not None or not required.issubset(bundle.namelist()):
+            raise ValueError(f"Invalid submission ZIP: {archive}")
+    print(f"{archive}  SHA-256 {digest(Path(archive))}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=("prepare", "ppo", "bc", "package", "all"))
+    stage = parser.parse_args().stage
+    os.chdir(ROOT)
+    os.environ.setdefault("MUJOCO_GL", "glfw" if os.name == "nt" else "osmesa")
+    for name, value in {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "LP_NUM_THREADS": "2"}.items():
+        os.environ.setdefault(name, value)
+    parameters, final_stage = prepare()
+    if stage in ("ppo", "all"):
+        train_ppo(final_stage)
+    if stage in ("bc", "all"):
+        train_bc(parameters)
+    if stage in ("package", "all"):
+        pack()
+
+
+if __name__ == "__main__":
+    main()

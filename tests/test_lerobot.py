@@ -42,14 +42,27 @@ def test_lerobot_roundtrip_alignment_provenance_and_bc(tmp_path):
     check_disjoint(ds, val)
     with pytest.raises(ValueError, match="overlap"):
         check_disjoint(ds, ds)
+    selected = EpisodeDataset(tmp_path / "train", [1])
+    assert selected.offsets == [0, 5] and selected.metadata[0]["seed"] == 11
+    np.testing.assert_allclose(selected[0][0], ds[3][0])
+    np.testing.assert_allclose(selected[4][2], ds[7][2])
+    np.testing.assert_allclose(next(selected.iter_proprio()), list(ds.iter_proprio())[1])
+    with pytest.raises(ValueError, match="distinct episode indices"):
+        EpisodeDataset(tmp_path / "train", [1, 1])
+    episode_file = tmp_path / "subset.json"
+    episode_file.write_text("[1]")
     history = train(
         tmp_path / "train",
         tmp_path / "val",
         tmp_path / "bc",
         epochs=1,
         use_proprio=True,
+        train_episodes=episode_file,
     )
     assert np.isfinite(history[0]["train_mse"]) and (tmp_path / "bc/best.ts").exists()
+    assert [item["seed"] for item in json.loads(
+        (tmp_path / "bc/best.json").read_text()
+    )["train_episode_keys"]] == [11]
 
 
 def test_lerobot_writer_rejects_invalid_or_duplicate_episode(tmp_path):

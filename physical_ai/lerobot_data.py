@@ -91,7 +91,7 @@ class LeRobotWriter:
 class LeRobotEpisodeDataset(Dataset):
     """Load the official format; cache one decoded episode for shuffled BC batches."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, episodes=None):
         from physical_ai.data import episode_key
 
         self.root = Path(directory)
@@ -125,6 +125,20 @@ class LeRobotEpisodeDataset(Dataset):
             raise ValueError("Episode provenance count mismatch")
         if len({episode_key(m) for m in self.metadata}) != len(self.metadata):
             raise ValueError("Duplicate episode resets")
+        source_offsets = self.offsets
+        selected = list(range(len(self.metadata))) if episodes is None else episodes
+        if (
+            not isinstance(selected, list)
+            or not selected
+            or any(type(i) is not int or not 0 <= i < len(self.metadata) for i in selected)
+            or len(set(selected)) != len(selected)
+        ):
+            raise ValueError("Expected a nonempty list of distinct episode indices")
+        self.metadata = [self.metadata[i] for i in selected]
+        self.source_ranges = [(source_offsets[i], source_offsets[i + 1]) for i in selected]
+        self.offsets = [0]
+        for start, end in self.source_ranges:
+            self.offsets.append(self.offsets[-1] + end - start)
         self._table = self.dataset.hf_dataset.with_format("numpy")
         self._cache_index = None
 
@@ -132,7 +146,7 @@ class LeRobotEpisodeDataset(Dataset):
         return self.offsets[-1]
 
     def iter_proprio(self):
-        for start, end in zip(self.offsets, self.offsets[1:]):
+        for start, end in self.source_ranges:
             yield np.stack(self._table[start:end][STATE]).astype(np.float64)
 
     def __getitem__(self, index):
@@ -140,16 +154,17 @@ class LeRobotEpisodeDataset(Dataset):
             raise IndexError(index)
         ep = bisect_right(self.offsets, index) - 1
         if self._cache_index != ep:
-            start, end = self.offsets[ep : ep + 2]
+            start, end = self.source_ranges[ep]
+            source_ep = self.metadata[ep]["episode_index"]
             rows = self._table[start:end]
-            if not np.all(rows["episode_index"] == ep):
+            if not np.all(rows["episode_index"] == source_ep):
                 raise ValueError("Episode frames out of order")
-            meta = self.dataset.meta.episodes[ep]
+            meta = self.dataset.meta.episodes[source_ep]
             timestamps = (
                 np.asarray(rows["timestamp"], dtype=float)
                 + meta[f"videos/{IMAGE}/from_timestamp"]
             ).tolist()
-            video = self.root / self.dataset.meta.get_video_file_path(ep, IMAGE)
+            video = self.root / self.dataset.meta.get_video_file_path(source_ep, IMAGE)
             frames = decode_video_frames(
                 video, timestamps, self.dataset.tolerance_s, "pyav"
             )

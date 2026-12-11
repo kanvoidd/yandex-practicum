@@ -112,6 +112,7 @@ def train(
     seed=0,
     device="cpu",
     image_augmentation=False,
+    train_episodes=None,
 ):
     if epochs < 1:
         raise ValueError("epochs must be positive")
@@ -119,7 +120,11 @@ def train(
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
-    training, validation = EpisodeDataset(train_dir), EpisodeDataset(val_dir)
+    selected = json.loads(Path(train_episodes).read_text()) if train_episodes else None
+    if train_episodes and not isinstance(selected, list):
+        raise ValueError("The episode file must contain a JSON array")
+    training = EpisodeDataset(train_dir, selected)
+    validation = EpisodeDataset(val_dir)
     check_disjoint(training, validation)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -244,6 +249,7 @@ def main():
     p.add_argument("--device", default="cpu")
     p.add_argument("--use-proprio", action="store_true")
     p.add_argument("--image-augmentation", action="store_true")
+    p.add_argument("--train-episodes", help="JSON array of zero-based training episode indices")
     print(json.dumps(train(**vars(p.parse_args())), indent=2))
 
 
