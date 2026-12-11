@@ -100,16 +100,24 @@ def require_admission(label, result):
         raise RuntimeError(f"{label}: {result['successes']}/{result['n']}; need 40/50")
 
 
+def reuse_stages(base, destination_root, original, parent):
+    while parent:
+        destination = destination_root / parent
+        if not destination.exists():
+            shutil.copytree(base / parent, destination)
+        parent = original[parent].get("resume_from") or original[parent].get("transfer_from")
+
+
+def select_expert(name, model):
+    save(RUN / "expert.json", dict(name=name, checkpoint=model.as_posix(), sha256=digest(model)))
+
+
 def train_ppo(final_stage):
     base, variant = RUN / "ppo", RUN / "ppo_variant"
     command("ppo", "physical_ai.train_curriculum", "--recipe", RECIPE, "--target", TARGET, "--out", base)
     original = {node["id"]: node for node in load(RECIPE)["stages"]}
     parent = original[final_stage].get("resume_from") or original[final_stage].get("transfer_from")
-    while parent:
-        destination = variant / parent
-        if not destination.exists():
-            shutil.copytree(base / parent, destination)
-        parent = original[parent].get("resume_from") or original[parent].get("transfer_from")
+    reuse_stages(base, variant, original, parent)
     command("ppo_variant", "physical_ai.train_curriculum", "--recipe", RUN / "ppo_variant.json",
             "--target", TARGET, "--out", variant)
     candidates = {
@@ -119,9 +127,42 @@ def train_ppo(final_stage):
     results = {name: evaluate(f"tune_{name}_base", "rl", model, TUNE_SEED)
                for name, model in candidates.items()}
     selected = max(results, key=lambda name: results[name]["successes"])
-    require_admission(selected, results[selected])
-    model = candidates[selected]
-    save(RUN / "expert.json", dict(name=selected, checkpoint=model.as_posix(), sha256=digest(model)))
+    if results[selected]["successes"] >= 40:
+        select_expert(selected, candidates[selected])
+    else:
+        recover_ppo()
+
+
+def recover_ppo():
+    name = "ppo_recovery"
+    directory = RUN / name
+    original = {node["id"]: node for node in load(RECIPE)["stages"]}
+    parent = "stage_002"
+    nodes = [original[node] for node in ("stage_000", "stage_001", parent)]
+    reuse_stages(RUN / "ppo", directory, original, parent)
+    for phase in (174, 166, 158, 150, 140, 130, 120, 110, 100, 92, 84, 76, 64, 50, 35, 20, 10, 1, 0):
+        key = f"phase_{phase:03d}"
+        train = dict(
+            original["stage_002"]["train"],
+            curriculum_bank="assets/reset_states/ur5e_cup_plate_source_df07fc965843",
+            curriculum_phase=phase,
+            curriculum_window=12,
+            total_steps=45000 if phase == 0 else 24000,
+            n_envs=6,
+            seed=1,
+            learning_rate=0.00015,
+            normal_fraction=0.15 if phase <= 10 else 0.0,
+            max_steps=600,
+        )
+        nodes.append(dict(id=key, robot=PAIR[1], task=PAIR[3], resume_from=parent, train=train))
+        parent = key
+    recipe = RUN / f"{name}.json"
+    save(recipe, dict(schema=1, stages=nodes, outputs={TARGET: parent}))
+    command(name, "physical_ai.train_curriculum", "--recipe", recipe, "--target", TARGET, "--out", directory)
+    model = directory / load(directory / "outputs.json")[TARGET]["checkpoint"]
+    evaluation = evaluate(f"tune_{name}_base", "rl", model, TUNE_SEED)
+    require_admission(name, evaluation)
+    select_expert(name, model)
 
 
 def collect(name, model, episodes, seed, attempts, *flags):
@@ -277,6 +318,10 @@ def pack():
         "parameters", "eval", "logs", "scenes", "videos", "bc", "ppo", "ppo_variant",
     ))):
         shutil.copytree(path, destination / path)
+    recovery = RUN / "ppo_recovery"
+    if (recovery / "outputs.json").is_file():
+        shutil.copytree(recovery, destination / recovery)
+        shutil.copy2(recovery.with_suffix(".json"), destination / recovery.with_suffix(".json"))
     for name in ("expert.json", "ppo_comparison.json", "ppo_variant.json", "train_25.json",
                  "results.md", "eval_summary.csv", "environment.txt"):
         shutil.copy2(RUN / name, destination / RUN / name)
@@ -311,7 +356,7 @@ def pack():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("prepare", "ppo", "bc", "package", "all"))
+    parser.add_argument("stage", choices=("prepare", "ppo", "recovery", "bc", "package", "all"))
     stage = parser.parse_args().stage
     os.chdir(ROOT)
     os.environ.setdefault("MUJOCO_GL", "glfw" if os.name == "nt" else "osmesa")
@@ -320,6 +365,8 @@ def main():
     parameters, final_stage = prepare()
     if stage in ("ppo", "all"):
         train_ppo(final_stage)
+    if stage == "recovery":
+        recover_ppo()
     if stage in ("bc", "all"):
         train_bc(parameters)
     if stage in ("package", "all"):
