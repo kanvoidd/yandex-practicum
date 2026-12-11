@@ -280,3 +280,15 @@ def test_bank_model_fingerprint_survives_unrelated_source_edit_but_rejects_model
     write_bank(incompatible, arrays, metadata)
     with pytest.raises(ValueError, match="model hash"):
         CurriculumEnv(state_bank=incompatible, phase=236)
+
+
+def test_packaged_reset_banks_match_scene_on_current_platform():
+    from physical_ai.curriculum import scene_fingerprint
+    from physical_ai.scenes import ROOT
+
+    banks = sorted((ROOT / "assets/reset_states").glob("*/meta/reset_bank.json"))
+    assert banks
+    for path in banks:
+        metadata = json.loads(path.read_text())["metadata"]
+        actual = scene_fingerprint(metadata["robot"], metadata["task"])
+        assert actual == metadata["model_sha256"], path

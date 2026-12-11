@@ -6,7 +6,7 @@
 
 ## Установка
 
-Из корня репозитория на Linux или WSL2 с Python 3.12:
+Команды выполняются из корня репозитория на Linux или WSL2 с Python 3.12.
 
 ```bash
 sudo apt-get update

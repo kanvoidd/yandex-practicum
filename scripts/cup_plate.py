@@ -227,6 +227,12 @@ def results():
         accepted = manifest["accepted"]
         lines.append(f"| [{path.name}]({path.as_posix()}/manifest.json) | {accepted} | "
                      f"{info['total_frames']} | {accepted}/{attempts} ({accepted/attempts:.1%}) |")
+    lines.extend(("", "Примеры provenance из каждого набора.", ""))
+    for name in ("train", "val", "augmented_train"):
+        path = DATA / name / "meta/provenance.jsonl"
+        row = json.loads(read(path).splitlines()[0])
+        lines.append(f"- [{name}]({path.as_posix()}) содержит эпизод с seed {row['seed']}, "
+                     f"{row['length']} кадрами и параметрами `{json.dumps(row['parameters'])}`.")
     lines.extend(("", "### Ошибка BC на выбранной эпохе", "",
                   "| Модель | Эпоха | Train MSE | Val MSE | SHA-256 TorchScript |",
                   "| --- | ---: | ---: | ---: | --- |"))
@@ -236,6 +242,18 @@ def results():
         row = load(path / "history.json")[epoch - 1]
         lines.append(f"| [{name}]({(path / 'history.json').as_posix()}) | {epoch} | "
                      f"{row['train_mse']:.6f} | {row['val_mse']:.6f} | `{digest(path / 'best.ts')}` |")
+    lines.extend(("", "### Разницы в итоговой оценке", ""))
+    comparisons = [
+        ("Вклад проприоцепции", "proprio_base", "baseline_base"),
+        ("Вклад объема обучающих данных", "proprio_base", "proprio_25_base"),
+        ("Аугментация в базовой сцене", "robust_base", "proprio_base"),
+        *((f"Аугментация в сцене {factor}", f"robust_{factor}", f"proprio_{factor}")
+          for factor in load(SCENES)["final"]),
+    ]
+    for title, left, right in comparisons:
+        a, b = (load(RUN / "eval" / f"final_{name}.json")["successes"] for name in (left, right))
+        suffix = " Разница неразличима по правилу протокола." if abs(a - b) <= 2 else ""
+        lines.append(f"- {title}. Разница составила {a - b:+d} успешных эпизодов из 50.{suffix}")
     (RUN / "results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     import importlib.metadata
 

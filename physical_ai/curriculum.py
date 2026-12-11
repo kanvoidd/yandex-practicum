@@ -7,6 +7,8 @@ Evaluation and demonstration collection always use ordinary ManipulationEnv rese
 from pathlib import Path
 import json
 import hashlib
+import os
+import xml.etree.ElementTree as ET
 import numpy as np
 import mujoco
 import torch
@@ -18,9 +20,17 @@ from physical_ai.env import ManipulationEnv
 from physical_ai.scenes import ROOT, build_scene
 
 
-def scene_fingerprint(robot, task):
+def scene_fingerprint(robot, task, *, legacy_native_path=False):
     """Hash this exact scene, independent of the checkout's absolute path."""
-    xml = build_scene(robot, task).replace(str(ROOT), "${PROJECT_ROOT}")
+    xml = build_scene(robot, task)
+    if legacy_native_path:
+        xml = xml.replace(str(ROOT), "${PROJECT_ROOT}")
+    else:
+        scene = ET.fromstring(xml)
+        compiler = scene.find("compiler")
+        meshdir = Path(compiler.get("meshdir")).relative_to(ROOT)
+        compiler.set("meshdir", f"${{PROJECT_ROOT}}/{meshdir.as_posix()}")
+        xml = ET.tostring(scene, encoding="unicode")
     return hashlib.sha256(xml.encode()).hexdigest()
 
 
@@ -110,8 +120,14 @@ class CurriculumEnv(ManipulationEnv):
         scene_hash = hashlib.sha256(
             Path(__file__).with_name("scenes.py").read_bytes()
         ).hexdigest()
-        if metadata.get("model_sha256"):
-            if metadata["model_sha256"] != scene_fingerprint(self.robot, self.task):
+        model_hash = metadata.get("model_sha256")
+        if model_hash:
+            canonical = scene_fingerprint(self.robot, self.task)
+            if model_hash != canonical and (
+                os.name != "nt"
+                or model_hash
+                != scene_fingerprint(self.robot, self.task, legacy_native_path=True)
+            ):
                 raise ValueError("Curriculum bank model hash mismatch; regenerate bank")
         elif metadata.get("scenes_sha256") != scene_hash:
             raise ValueError(
