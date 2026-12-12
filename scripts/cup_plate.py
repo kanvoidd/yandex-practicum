@@ -1,6 +1,7 @@
 """Run the UR5e cup_plate experiments and build the review bundle."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
 import json
@@ -195,18 +196,22 @@ def train_bc(parameters):
         if group == "train":
             label = f"admission_{factor}"
             require_admission(label, evaluate(label, "rl", expert, TUNE_SEED, path))
-    collect("train", expert, 100, 1000, 500)
-    collect("val", expert, 20, 10000, 100)
-    augmented = collect("augmented_train", expert, 100, 20000, 500,
-                        "--scene-bank", RUN / "parameters/my_training_scenes.json")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        train_data = pool.submit(collect, "train", expert, 100, 1000, 500)
+        val_data = pool.submit(collect, "val", expert, 20, 10000, 100)
+        augmented_data = pool.submit(
+            collect, "augmented_train", expert, 100, 20000, 500,
+            "--scene-bank", RUN / "parameters/my_training_scenes.json",
+        )
+        train_data.result()
+        val_data.result()
+        augmented = augmented_data.result()
     if {json.dumps(row["parameters"], sort_keys=True) for row in augmented} != {
         json.dumps(value, sort_keys=True) for value in load(SCENES)["train"].values()
     }:
         raise ValueError("Missing training scene in augmented demonstrations")
-    models = dict(rl=expert)
-    for name in ("baseline", "proprio", "proprio_25", "robust"):
+    def fit_bc(name):
         out = RUN / "bc" / name
-        models[name] = out / "best.ts"
         train = DATA / ("augmented_train" if name == "robust" else "train")
         flags = [] if name == "baseline" else ["--use-proprio"]
         if name == "proprio_25":
@@ -215,6 +220,11 @@ def train_bc(parameters):
         if not history.exists() or len(load(history)) != EPOCHS:
             command(f"bc_{name}", "physical_ai.bc", "--train-dir", train, "--val-dir",
                     DATA / "val", "--out", out, "--epochs", EPOCHS, "--seed", 0, *flags)
+        return name, out / "best.ts"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        models = dict(rl=expert)
+        models.update(pool.map(fit_bc, ("baseline", "proprio", "proprio_25", "robust")))
     for group, seed in (("tune", TUNE_SEED), ("final", FINAL_SEED)):
         for name, model in models.items():
             kind = "rl" if name == "rl" else "bc"
@@ -322,7 +332,7 @@ def pack():
     if (recovery / "outputs.json").is_file():
         shutil.copytree(recovery, destination / recovery)
         shutil.copy2(recovery.with_suffix(".json"), destination / recovery.with_suffix(".json"))
-    for name in ("ppo_guided", "ppo_approach"):
+    for name in ("ppo_guided", "ppo_approach", "ppo_transfer"):
         guided_directory = RUN / name
         if guided_directory.is_dir():
             shutil.copytree(guided_directory, destination / guided_directory)
