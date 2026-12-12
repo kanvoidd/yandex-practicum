@@ -46,6 +46,8 @@ python scripts/cup_plate.py package
 командой `python -m scripts.guided_ppo` после получения
 `runs/cup_plate/ppo_recovery/phase_174/last.zip`. Для остановки на конкретной
 учебной фазе передайте, например, `--through 150`.
+Команда `python -m scripts.guided_ppo --approach` продолжает со стадии
+`ppo_guided/phase_064` и добавляет награду за подход и подбор чашки.
 `bc` проверяет допуск эксперта на измененных сценах, собирает LeRobot v3,
 обучает четыре варианта BC и проводит оценки. `package` проверяет загрузку
 четырех моделей и собирает `runs/cup_plate/ur5e-cup-plate-review.zip`.
