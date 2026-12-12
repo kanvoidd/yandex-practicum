@@ -25,6 +25,7 @@ SCENES = Path("configs/cup_plate_experiments.json")
 TARGET = "ur5e/cup_plate"
 PAIR = ("--robot", "ur5e", "--task", "cup_plate")
 EPOCHS = 30
+BC_RUNS = ("baseline", "proprio", "proprio_25", "robust")
 TUNE_SEED = 50000
 FINAL_SEED = 60000
 EVAL_EPISODES = 50
@@ -83,6 +84,21 @@ def prepare():
 
 def evaluate(label, kind, checkpoint, seed, parameters=None, episodes=EVAL_EPISODES, videos=None):
     path = RUN / "eval" / f"{label}.json"
+    expected_seeds = list(range(seed, seed + episodes))
+    expected_parameters = load(parameters) if parameters else {}
+    if path.is_file():
+        try:
+            existing = load(path)
+        except json.JSONDecodeError:
+            existing = {}
+        if (existing.get("kind") == kind and existing.get("checkpoint_sha256") == digest(checkpoint)
+                and existing.get("robot") == PAIR[1] and existing.get("task") == PAIR[3]
+                and existing.get("max_steps") == 1000
+                and existing.get("parameters") == expected_parameters and existing.get("n") == episodes
+                and [row["seed"] for row in existing.get("episodes", [])] == expected_seeds
+                and (not videos or all((videos / f"ur5e_cup_plate_{i}.mp4").is_file()
+                                       for i in expected_seeds))):
+            return existing
     flags = []
     if parameters:
         flags.extend(("--parameters", parameters))
@@ -91,7 +107,7 @@ def evaluate(label, kind, checkpoint, seed, parameters=None, episodes=EVAL_EPISO
     command(label, "physical_ai.evaluate", *PAIR, "--kind", kind, "--checkpoint", checkpoint,
             "--episodes", episodes, "--seed", seed, "--out", path, *flags)
     result = load(path)
-    if result["n"] != episodes or [row["seed"] for row in result["episodes"]] != list(range(seed, seed + episodes)):
+    if result["n"] != episodes or [row["seed"] for row in result["episodes"]] != expected_seeds:
         raise ValueError(f"Incomplete or unpaired evaluation: {path}")
     return result
 
@@ -224,8 +240,12 @@ def train_bc(parameters):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         models = dict(rl=expert)
-        models.update(pool.map(fit_bc, ("baseline", "proprio", "proprio_25", "robust")))
-    for group, seed in (("tune", TUNE_SEED), ("final", FINAL_SEED)):
+        models.update(pool.map(fit_bc, BC_RUNS))
+    evaluate_policies(parameters, models)
+
+
+def evaluate_policies(parameters, models):
+    def evaluate_group(group, seed):
         for name, model in models.items():
             kind = "rl" if name == "rl" else "bc"
             base = evaluate(f"{group}_{name}_base", kind, model, seed)
@@ -238,6 +258,12 @@ def train_bc(parameters):
                     result = evaluate(label, kind, model, seed, path)
                     if group == "final":
                         record_episode(label, kind, model, result, path)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tuning = pool.submit(evaluate_group, "tune", TUNE_SEED)
+        final = pool.submit(evaluate_group, "final", FINAL_SEED)
+        tuning.result()
+        final.result()
 
 
 def record_episode(label, kind, model, result, parameters=None):
@@ -370,7 +396,7 @@ def pack():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("prepare", "ppo", "recovery", "bc", "package", "all"))
+    parser.add_argument("stage", choices=("prepare", "ppo", "recovery", "bc", "evaluate", "package", "all"))
     stage = parser.parse_args().stage
     os.chdir(ROOT)
     os.environ.setdefault("MUJOCO_GL", "glfw" if os.name == "nt" else "osmesa")
@@ -383,6 +409,17 @@ def main():
         recover_ppo()
     if stage in ("bc", "all"):
         train_bc(parameters)
+    if stage == "evaluate":
+        selection = load(RUN / "expert.json")
+        models = dict(rl=Path(selection["checkpoint"]))
+        if digest(models["rl"]) != selection["sha256"]:
+            raise ValueError("Selected expert checkpoint has changed")
+        for name in BC_RUNS:
+            path = RUN / "bc" / name
+            if len(load(path / "history.json")) != EPOCHS:
+                raise ValueError(f"Incomplete BC training: {path}")
+            models[name] = path / "best.ts"
+        evaluate_policies(parameters, models)
     if stage in ("package", "all"):
         pack()
 
