@@ -322,6 +322,9 @@ def pack():
     if (recovery / "outputs.json").is_file():
         shutil.copytree(recovery, destination / recovery)
         shutil.copy2(recovery.with_suffix(".json"), destination / recovery.with_suffix(".json"))
+    guided_directory = RUN / "ppo_guided"
+    if guided_directory.is_dir():
+        shutil.copytree(guided_directory, destination / guided_directory)
     for name in ("expert.json", "ppo_comparison.json", "ppo_variant.json", "train_25.json",
                  "results.md", "eval_summary.csv", "environment.txt"):
         shutil.copy2(RUN / name, destination / RUN / name)
