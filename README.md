@@ -3,6 +3,7 @@
 Финальный проект Physical AI. В MuJoCo обучается эксперт PPO, собираются
 его демонстрации LeRobot v3 и проверяются модели Behavior Cloning.
 Порядок экспериментов и состояние измерений описаны в [отчете](REPORT.md).
+[Готовый ZIP для ревью](https://github.com/kanvoidd/yandex-practicum/blob/main/submission/ur5e-cup-plate-review.zip).
 
 ## Установка
 

@@ -19,6 +19,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN = Path("runs/cup_plate")
+PUBLISHED_BUNDLE = Path("submission/ur5e-cup-plate-review.zip")
 DATA = Path("data/ur5e/cup_plate")
 RECIPE = Path("configs/ppo_calibrated.json")
 SCENES = Path("configs/cup_plate_experiments.json")
@@ -346,22 +347,36 @@ def pack():
     tracked = subprocess.check_output(["git", "ls-files", "-z"]).decode().rstrip("\0").split("\0")
     for name in tracked:
         path = Path(name)
-        if path.is_file():
+        if path != PUBLISHED_BUNDLE and path.is_file():
             target = destination / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
     for path in (DATA, *(RUN / name for name in (
-        "parameters", "eval", "logs", "scenes", "videos", "bc", "ppo", "ppo_variant",
+        "parameters", "eval", "logs", "scenes", "videos", "ppo",
     ))):
         shutil.copytree(path, destination / path)
+    shutil.copytree(
+        RUN / "bc", destination / RUN / "bc",
+        ignore=shutil.ignore_patterns("last.pt", "last.ts", "last.json"),
+    )
+    official_variant = RUN / "ppo_variant"
+    variant_final = load(official_variant / "outputs.json")[TARGET]["source_stage"]
+    shared = [path.name for path in official_variant.glob("stage_*") if path.name != variant_final]
+    shutil.copytree(official_variant, destination / official_variant, ignore=shutil.ignore_patterns(*shared))
     recovery = RUN / "ppo_recovery"
     if (recovery / "outputs.json").is_file():
-        shutil.copytree(recovery, destination / recovery)
+        shutil.copytree(
+            recovery, destination / recovery,
+            ignore=shutil.ignore_patterns("stage_000", "stage_001", "stage_002"),
+        )
         shutil.copy2(recovery.with_suffix(".json"), destination / recovery.with_suffix(".json"))
     for name in ("ppo_guided", "ppo_approach", "ppo_transfer"):
         guided_directory = RUN / name
         if guided_directory.is_dir():
             shutil.copytree(guided_directory, destination / guided_directory)
+    inspection = RUN / "inspection"
+    if inspection.is_dir():
+        shutil.copytree(inspection, destination / inspection)
     for name in ("expert.json", "ppo_comparison.json", "ppo_variant.json", "train_25.json",
                  "results.md", "eval_summary.csv", "environment.txt"):
         shutil.copy2(RUN / name, destination / RUN / name)
