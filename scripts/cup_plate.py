@@ -282,19 +282,23 @@ def results():
     ]
     with (RUN / "eval_summary.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(("split", "run", "seed", "successes", "episodes", "success_rate"))
+        writer.writerow(("split", "run", "seed", "successes", "episodes", "success_rate",
+                         "wilson_95_low", "wilson_95_high"))
         for group in ("tune", "final", "admission"):
-            lines.extend((f"### {group}", "", "| Прогон | Seed | Успехи | SR | Разница с базой |",
-                          "| --- | ---: | ---: | ---: | ---: |"))
+            lines.extend((f"### {group}", "", "| Прогон | Seed | Успехи | SR | 95% ДИ Уилсона | Разница с базой |",
+                          "| --- | ---: | ---: | ---: | ---: | ---: |"))
             for path in sorted((RUN / "eval").glob(f"{group}_*.json")):
                 row = load(path)
                 seed = row["episodes"][0]["seed"]
-                writer.writerow((group, path.stem, seed, row["successes"], row["n"], row["success_rate"]))
+                low, high = row["wilson_95"]
+                writer.writerow((group, path.stem, seed, row["successes"], row["n"],
+                                 row["success_rate"], low, high))
                 base = path.with_stem(path.stem.rsplit("_", 1)[0] + "_base")
                 delta = row["successes"] - load(base)["successes"] if base != path and base.is_file() else None
                 difference = f"{delta:+d}" if delta is not None else ""
                 lines.append(f"| [{path.stem}]({path.as_posix()}) | {seed} | "
-                             f"{row['successes']}/{row['n']} | {row['success_rate']:.1%} | {difference} |")
+                             f"{row['successes']}/{row['n']} | {row['success_rate']:.1%} | "
+                             f"{low:.1%} … {high:.1%} | {difference} |")
             lines.append("")
     lines.extend(("### Данные LeRobot v3", "", "| Набор | Эпизоды | Кадры | Сбор |",
                   "| --- | ---: | ---: | ---: |"))
